@@ -1,0 +1,7 @@
+config.json
+state.json
+killswitch.log*
+*.tmp
+__pycache__/
+ЗАЛИТЬ_НА_GITHUB.bat
+publish.ps1

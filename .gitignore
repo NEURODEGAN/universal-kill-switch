@@ -5,3 +5,6 @@ killswitch.log*
 __pycache__/
 ЗАЛИТЬ_НА_GITHUB.bat
 publish.ps1
+app.ico
+build/
+dist/

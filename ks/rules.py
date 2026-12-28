@@ -47,6 +47,8 @@ DEFAULT_CONFIG = {
     "vpn_server_ips": [],
     "allow_dns_servers": [],
     "poll_seconds": 3,
+    "language": "",
+    "window_zoom": 1.0,
 }
 
 

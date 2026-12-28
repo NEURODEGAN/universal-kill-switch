@@ -22,9 +22,9 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+from ks import autostart as autostart_task  # noqa: E402
 from ks import core, netinfo  # noqa: E402
 
-TASK_NAME = "UniversalKillSwitch"
 SCRIPT = os.path.abspath(__file__)
 
 
@@ -109,21 +109,15 @@ def _pythonw():
 
 
 def autostart_enabled():
-    r = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME], capture_output=True,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    return r.returncode == 0
+    return autostart_task.enabled()
 
 
 def autostart(on):
     if on:
-        tr = subprocess.list2cmdline([_pythonw(), SCRIPT, "watch"])
-        r = subprocess.run(["schtasks", "/Create", "/TN", TASK_NAME, "/TR", tr, "/SC", "ONLOGON",
-                            "/RL", "HIGHEST", "/F"], capture_output=True, text=True)
+        ok, err = autostart_task.enable(_pythonw(), subprocess.list2cmdline([SCRIPT, "watch"]))
     else:
-        r = subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"], capture_output=True, text=True)
-    ok = r.returncode == 0
-    print(("Автозапуск включен" if on else "Автозапуск выключен") if ok else
-          f"Не получилось: {(r.stderr or r.stdout).strip()}")
+        ok, err = autostart_task.disable()
+    print(("Автозапуск включен" if on else "Автозапуск выключен") if ok else f"Не получилось: {err}")
     return ok
 
 

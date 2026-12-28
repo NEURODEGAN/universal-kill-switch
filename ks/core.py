@@ -3,19 +3,48 @@ import ctypes
 import ipaddress
 import json
 import os
+import sys
 import threading
 import time
 from datetime import datetime
 
 from . import netinfo, rules, wfp
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if getattr(sys, "frozen", False):  # installed app: Program Files is read-only by design
+    BASE_DIR = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "KillSwitch")
+    os.makedirs(BASE_DIR, exist_ok=True)
+else:
+    BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 STATE_PATH = os.path.join(BASE_DIR, "state.json")
 LOG_PATH = os.path.join(BASE_DIR, "killswitch.log")
 MUTEX_NAME = "Global\\UniversalKillSwitchWatcher"
+LOCK_NAME = "Global\\UniversalKillSwitchLock"
 
 LOOPBACK_IF_TYPE = 24
+
+
+# ---------------------------------------------------------------- lock
+
+class SystemLock:
+    """Cross-process lock: on/off and the watcher must never interleave."""
+
+    def __enter__(self):
+        k32 = ctypes.WinDLL("kernel32.dll", use_last_error=True)
+        k32.CreateMutexW.restype = ctypes.c_void_p
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        self._k32 = k32
+        self._h = k32.CreateMutexW(None, False, LOCK_NAME)
+        if not self._h:
+            raise OSError("не удалось получить блокировку настроек")
+        if k32.WaitForSingleObject(self._h, 30_000) not in (0, 0x80):  # WAIT_OBJECT_0, WAIT_ABANDONED
+            k32.CloseHandle(ctypes.c_void_p(self._h))
+            raise OSError("настройки заняты другим процессом, попробуйте ещё раз")
+        return self
+
+    def __exit__(self, *exc):
+        self._k32.ReleaseMutex(ctypes.c_void_p(self._h))
+        self._k32.CloseHandle(ctypes.c_void_p(self._h))
 
 
 # ---------------------------------------------------------------- files
@@ -59,11 +88,30 @@ def load_state():
     st.setdefault("learned_apps", [])
     st.setdefault("resolved_hosts", {})
     st.setdefault("fingerprint", "")
+    st.setdefault("resume_at", 0)
     return st
 
 
 def save_state(st):
     _write_json(STATE_PATH, st)
+
+
+def update_config(**changes):
+    with SystemLock():
+        cfg = load_config()
+        cfg.update(changes)
+        _write_json(CONFIG_PATH, cfg)
+    return cfg
+
+
+def _save_learned(st):
+    """Stores what detection learned without touching on/off, which may have changed meanwhile."""
+    fresh = load_state()
+    for key in ("learned_server_ips", "learned_apps"):
+        fresh[key] += [x for x in st[key] if x not in fresh[key]]
+    fresh["resolved_hosts"].update(st["resolved_hosts"])
+    save_state(fresh)
+    return fresh
 
 
 # ---------------------------------------------------------------- detection
@@ -244,42 +292,63 @@ def active_filter_count():
 
 # ---------------------------------------------------------------- high level
 
-def enable():
+def enable(from_pause=False):
     cfg, st = load_config(), load_state()
     snap = Snapshot(cfg, st)
-    added, skipped = apply(snap.specs)
-    st["enabled"] = True
-    st["fingerprint"] = snap.fingerprint
-    save_state(st)
+    with SystemLock():
+        if from_pause and not load_state()["resume_at"]:  # user pressed "off" meanwhile
+            return snap, 0, []
+        added, skipped = apply(snap.specs)
+        st = _save_learned(st)
+        st["enabled"] = True
+        st["resume_at"] = 0
+        st["fingerprint"] = snap.fingerprint
+        save_state(st)
     log(f"защита включена, фильтров {added}")
     for s in skipped:
         log(f"пропущено: {s}")
     return snap, added, skipped
 
 
-def disable():
-    n = remove()
-    st = load_state()
-    st["enabled"] = False
-    st["fingerprint"] = ""
-    save_state(st)
+def disable(resume_at=0):
+    with SystemLock():
+        n = remove()
+        st = load_state()
+        st["enabled"] = False
+        st["resume_at"] = resume_at
+        st["fingerprint"] = ""
+        save_state(st)
     log(f"защита выключена, удалено фильтров {n}")
     return n
 
 
-def sync_once(force_routes=True):
+def pause(seconds):
+    """Opens the internet for a while. The watcher turns protection back on by itself."""
+    n = disable(resume_at=time.time() + seconds)
+    log(f"пауза на {int(seconds)} с")
+    return n
+
+
+def sync_once(force_routes=True, force=False):
     """If enabled, re-applies filters when the system changed. Returns True if re-applied."""
     st = load_state()
     if not st["enabled"]:
+        if st["resume_at"] and time.time() >= st["resume_at"]:
+            enable(from_pause=True)
+            log("пауза закончилась")
+            return True
         return False
     cfg = load_config()
     snap = Snapshot(cfg, st, refresh_routes=force_routes)
-    if snap.fingerprint == st["fingerprint"]:
+    with SystemLock():
+        st = _save_learned(st)
+        if not st["enabled"]:  # turned off while we were looking around
+            return False
+        if snap.fingerprint == st["fingerprint"] and not force:
+            return False
+        added, skipped = apply(snap.specs)
+        st["fingerprint"] = snap.fingerprint
         save_state(st)
-        return False
-    added, skipped = apply(snap.specs)
-    st["fingerprint"] = snap.fingerprint
-    save_state(st)
     log(f"правила обновлены, фильтров {added}")
     for s in skipped:
         log(f"пропущено: {s}")
